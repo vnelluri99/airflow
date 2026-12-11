@@ -29,10 +29,11 @@ pytest.importorskip("flask_session")
 
 from airflow import DAG
 from airflow.models.baseoperator import BaseOperator
-from airflow.providers.common.compat.sdk import AirflowException, timezone
-from airflow.providers.databricks.hooks.databricks import RunLifeCycleState
+from airflow.providers.common.compat.sdk import AirflowException, TaskGroup, timezone
+from airflow.providers.databricks.hooks.databricks import RunLifeCycleState, RunState
 from airflow.providers.databricks.operators.databricks import DatabricksNotebookOperator
 from airflow.providers.databricks.operators.databricks_workflow import (
+    DatabricksRepairFailedOperator,
     DatabricksWorkflowTaskGroup,
     WorkflowRunMetadata,
     _CreateDatabricksWorkflowOperator,
@@ -649,3 +650,169 @@ class TestTaskGroupExternalDependencyTransfer:
             tg >> end
         nb = dag.get_task("tg.nb")
         assert "end" in nb.downstream_task_ids
+
+
+class TestDatabricksRepairFailedOperator:
+    RUN_ID = 456
+    JOB_CLUSTERS = TestTaskGroupExternalDependencyTransfer.JOB_CLUSTERS
+    SUCCESS = RunState("TERMINATED", "SUCCESS")
+    FAILED = RunState("TERMINATED", "FAILED")
+    RUNNING = RunState("RUNNING")
+
+    def _build(self, **kwargs):
+        with DAG(dag_id="test_repair", start_date=DEFAULT_DATE, schedule=None) as dag:
+            with DatabricksWorkflowTaskGroup(
+                group_id="etl", databricks_conn_id="databricks_conn", job_clusters=self.JOB_CLUSTERS
+            ) as etl:
+                first = DatabricksNotebookOperator(
+                    task_id="first", notebook_path="/t", source="WORKSPACE", job_cluster_key="c"
+                )
+                last = DatabricksNotebookOperator(
+                    task_id="last", notebook_path="/t", source="WORKSPACE", job_cluster_key="c"
+                )
+                first >> last
+            repair = DatabricksRepairFailedOperator(
+                task_id="repair_etl", workflow_task_group=etl, polling_period_seconds=0, **kwargs
+            )
+            publish = EmptyOperator(task_id="publish")
+            repair >> publish
+        return dag, repair
+
+    def _context(self, metadata=None):
+        if metadata is None:
+            metadata = {"conn_id": "databricks_conn", "job_id": 123, "run_id": self.RUN_ID}
+        ti = MagicMock()
+        ti.xcom_pull.return_value = metadata
+        return {"ti": ti}
+
+    def test_init_wires_operator_after_group(self):
+        dag, repair = self._build()
+        assert repair.trigger_rule == "all_done"
+        assert repair.launch_task_id == "etl.launch"
+        assert repair.upstream_task_ids == {"etl.last"}
+        assert dag.get_task("publish").upstream_task_ids == {"repair_etl"}
+
+    def test_init_rejects_other_task_groups(self):
+        with DAG(dag_id="test_repair_bad_group", start_date=DEFAULT_DATE, schedule=None):
+            with TaskGroup(group_id="plain") as plain:
+                EmptyOperator(task_id="t")
+            with pytest.raises(ValueError, match="must be a DatabricksWorkflowTaskGroup"):
+                DatabricksRepairFailedOperator(task_id="repair", workflow_task_group=plain)
+
+    def test_init_rejects_group_without_launch_task(self):
+        with DAG(dag_id="test_repair_open_group", start_date=DEFAULT_DATE, schedule=None):
+            with DatabricksWorkflowTaskGroup(group_id="etl", databricks_conn_id="databricks_conn") as etl:
+                with pytest.raises(ValueError, match="has no launch task yet"):
+                    DatabricksRepairFailedOperator(task_id="repair", workflow_task_group=etl)
+                DatabricksNotebookOperator(task_id="nb", notebook_path="/t", source="WORKSPACE")
+
+    def test_init_rejects_zero_repair_attempts(self):
+        with pytest.raises(ValueError, match="max_repair_attempts must be at least 1"):
+            self._build(max_repair_attempts=0)
+
+    def test_execute_succeeded_run_is_not_repaired(self, mock_databricks_hook):
+        _, repair = self._build()
+        hook = mock_databricks_hook.return_value
+        hook.get_run_state.side_effect = [self.RUNNING, self.SUCCESS]
+
+        repair.execute(self._context())
+
+        mock_databricks_hook.assert_called_once_with(
+            "databricks_conn", retry_limit=3, retry_delay=1, caller="DatabricksRepairFailedOperator"
+        )
+        hook.repair_run.assert_not_called()
+        assert hook.get_run_state.call_count == 2
+
+    def test_execute_repairs_failed_run(self, mock_databricks_hook):
+        _, repair = self._build()
+        hook = mock_databricks_hook.return_value
+        hook.get_run_state.side_effect = [self.FAILED, self.RUNNING, self.SUCCESS]
+        hook.get_latest_repair_id.return_value = None
+
+        repair.execute(self._context())
+
+        hook.repair_run.assert_called_once_with({"run_id": self.RUN_ID, "rerun_all_failed_tasks": True})
+        assert repair.repairing_run_id is None
+
+    def test_execute_continues_repair_chain(self, mock_databricks_hook):
+        _, repair = self._build(max_repair_attempts=2)
+        hook = mock_databricks_hook.return_value
+        hook.get_run_state.side_effect = [self.FAILED, self.FAILED, self.SUCCESS]
+        hook.get_latest_repair_id.side_effect = [None, 11]
+
+        repair.execute(self._context())
+
+        assert hook.repair_run.call_args_list[1].args[0] == {
+            "run_id": self.RUN_ID,
+            "rerun_all_failed_tasks": True,
+            "latest_repair_id": 11,
+        }
+
+    def test_execute_fails_when_out_of_repair_attempts(self, mock_databricks_hook):
+        _, repair = self._build(max_repair_attempts=1)
+        hook = mock_databricks_hook.return_value
+        hook.get_run_state.side_effect = [self.FAILED, self.FAILED]
+        hook.get_latest_repair_id.return_value = None
+
+        with pytest.raises(AirflowException, match="still failed after 1 repair attempt"):
+            repair.execute(self._context())
+        hook.repair_run.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "run_state",
+        [RunState("SKIPPED"), RunState("TERMINATED", "MAXIMUM_CONCURRENT_RUNS_REACHED")],
+    )
+    def test_execute_fails_for_unrepairable_run(self, mock_databricks_hook, run_state):
+        _, repair = self._build()
+        hook = mock_databricks_hook.return_value
+        hook.get_run_state.return_value = run_state
+
+        with pytest.raises(AirflowException, match="cannot be repaired"):
+            repair.execute(self._context())
+        hook.repair_run.assert_not_called()
+
+    @pytest.mark.parametrize("result_state", ["TIMEDOUT", "CANCELED"])
+    def test_execute_repairs_timed_out_or_canceled_run(self, mock_databricks_hook, result_state):
+        _, repair = self._build()
+        hook = mock_databricks_hook.return_value
+        hook.get_run_state.side_effect = [RunState("TERMINATED", result_state), self.SUCCESS]
+        hook.get_latest_repair_id.return_value = None
+
+        repair.execute(self._context())
+
+        hook.repair_run.assert_called_once()
+
+    def test_execute_fails_when_launch_did_not_run(self, mock_databricks_hook):
+        _, repair = self._build()
+        context = self._context()
+        context["ti"].xcom_pull.return_value = None
+
+        with pytest.raises(AirflowException, match="did not start a Databricks run"):
+            repair.execute(context)
+        context["ti"].xcom_pull.assert_called_once_with(task_ids="etl.launch")
+        mock_databricks_hook.assert_not_called()
+
+    def test_execute_uses_explicit_conn_id(self, mock_databricks_hook):
+        _, repair = self._build(databricks_conn_id="other_conn")
+        mock_databricks_hook.return_value.get_run_state.return_value = self.SUCCESS
+
+        repair.execute(self._context())
+
+        assert mock_databricks_hook.call_args.args[0] == "other_conn"
+
+    def test_on_kill_cancels_repair_in_progress(self):
+        _, repair = self._build()
+        repair._hook = MagicMock()
+        repair.repairing_run_id = self.RUN_ID
+
+        repair.on_kill()
+
+        repair._hook.cancel_run.assert_called_once_with(self.RUN_ID)
+
+    def test_on_kill_does_nothing_without_repair(self):
+        _, repair = self._build()
+        repair._hook = MagicMock()
+
+        repair.on_kill()
+
+        repair._hook.cancel_run.assert_not_called()

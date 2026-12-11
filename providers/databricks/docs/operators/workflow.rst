@@ -89,8 +89,38 @@ links are stored when the tasks run, so they appear for runs executed after the 
 Airflow 3.0 to 3.1.0 do not offer repair links. On Airflow 2 the repair action is served by the legacy
 Flask-AppBuilder view. In both cases the repair links are authorized with Dag-run edit access.
 
+To repair a failed run automatically instead of with a click, add a
+:class:`~airflow.providers.databricks.operators.databricks_workflow.DatabricksRepairFailedOperator` after the
+task group, as described in :ref:`howto/operator:DatabricksRepairFailedOperator`.
+
 .. note::
 
     On Airflow 3 the repair endpoint reads the ``launch`` task's XCom result directly from the metadata
     database on the API server. Repair is therefore not supported when a custom XCom backend stores XCom
     values outside the metadata database.
+
+.. _howto/operator:DatabricksRepairFailedOperator:
+
+DatabricksRepairFailedOperator
+------------------------------
+
+All tasks of a ``DatabricksWorkflowTaskGroup`` share one Databricks job run. Retrying one of those tasks in
+Airflow reattaches it to the same run, so a failed run cannot be fixed with Airflow retries. Use the
+:class:`~airflow.providers.databricks.operators.databricks_workflow.DatabricksRepairFailedOperator` to repair
+the run once all tasks of the group have finished.
+
+The operator is placed after the task group and uses the ``all_done`` trigger rule, so it runs whether the
+group's tasks succeeded or failed. It waits until the Databricks run has finished. If the run failed, timed
+out or was canceled, it repairs the run with ``rerun_all_failed_tasks``, which reruns the failed tasks and the
+tasks that depend on them, and waits for the result. If nothing failed, it succeeds without repairing.
+``max_repair_attempts`` (default ``1``) sets how many repairs are tried before the operator fails.
+
+.. exampleinclude:: /../../databricks/tests/system/databricks/example_databricks_workflow.py
+    :language: python
+    :start-after: [START howto_databricks_repair_failed]
+    :end-before: [END howto_databricks_repair_failed]
+
+Make the tasks that need the whole workflow to succeed depend on the repair task rather than on the task
+group. The Dag run then succeeds after a successful repair, while the Airflow tasks that failed in the group
+stay failed as a record of the original failure. Clearing them afterwards turns them green without running
+anything again on Databricks.
